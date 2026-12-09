@@ -4,7 +4,7 @@ ARG CODEX_CLI_VERSION=0.175.0
 ARG CODEX_PROXY_COMMIT=da828dafa0bb98a932e022edb608e6b35f0a8d9b
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+    && apt-get install -y --no-install-recommends bubblewrap ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install --global "@openai/codex@${CODEX_CLI_VERSION}"
@@ -25,7 +25,8 @@ ENV NODE_ENV=production \
     CODEX_PROXY_HOST=127.0.0.1 \
     CODEX_PROXY_PORT=3466 \
     CODEX_PROXY_INIT_POOL=0 \
-    CODEX_PROXY_RUNTIME=pool \
+    CODEX_PROXY_RUNTIME=oneshot \
+    CODEX_PROXY_DEBUG=1 \
     CODEX_PROXY_SANDBOX=read-only \
     CODEX_PROXY_APPROVAL_POLICY=never
 
