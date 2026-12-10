@@ -60,6 +60,9 @@ function startProxy() {
         CODEX_HOME: codexHome,
         CODEX_PROXY_HOST: "127.0.0.1",
         CODEX_PROXY_PORT: String(proxyPort),
+        // Keep model receipts in logs, without dumping messages or credentials.
+        CODEX_PROXY_DEBUG: "0",
+        CODEX_PROXY_TRACE: "0",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -474,7 +477,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.url === "/health" || req.url === "/healthz") {
-    return json(res, 200, { ok: true, proxyRunning: Boolean(proxyProcess) });
+    return json(res, 200, { ok: true, proxyRunning: Boolean(proxyProcess), modelEvidenceVersion: 1 });
   }
 
   if (!keyMatches(requestKey(req))) return json(res, 401, { error: "invalid_bridge_key" });

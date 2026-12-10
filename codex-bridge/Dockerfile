@@ -8,12 +8,16 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install --global "@openai/codex@${CODEX_CLI_VERSION}"
+COPY proxy-model-evidence.patch /tmp/proxy-model-evidence.patch
 
 RUN git clone https://github.com/mehdic/codex-proxy.git /opt/codex-proxy \
     && cd /opt/codex-proxy \
     && git checkout "${CODEX_PROXY_COMMIT}" \
+ && git apply --check /tmp/proxy-model-evidence.patch \
+ && git apply /tmp/proxy-model-evidence.patch \
     && npm ci \
     && npm run build \
+ && node --test dist/__tests__/ours-model.test.js \
     && npm prune --omit=dev \
     && rm -rf /root/.npm /opt/codex-proxy/.git
 
@@ -27,7 +31,7 @@ ENV NODE_ENV=production \
     CODEX_PROXY_PORT=3466 \
     CODEX_PROXY_INIT_POOL=0 \
     CODEX_PROXY_RUNTIME=oneshot \
-    CODEX_PROXY_DEBUG=1 \
+    CODEX_PROXY_DEBUG=0 \
     CODEX_PROXY_SANDBOX=read-only \
     CODEX_PROXY_APPROVAL_POLICY=never
 

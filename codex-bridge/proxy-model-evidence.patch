@@ -1,0 +1,184 @@
+diff --git a/src/__tests__/ours-model.test.ts b/src/__tests__/ours-model.test.ts
+new file mode 100644
+index 0000000..0794005
+--- /dev/null
++++ b/src/__tests__/ours-model.test.ts
+@@ -0,0 +1,80 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {chatRequestToOptions} from '../adapter/openai-to-codex.js';
++import {CodexSubprocess} from '../subprocess/manager.js';
++
++test('requested effort reaches turn/start; thread confirmation is not the request echo', async () => {
++  const {options} = chatRequestToOptions({model:'gpt-5.6-sol',reasoning_effort:'high',messages:[{role:'user',content:'test'}]});
++  const worker = new CodexSubprocess();
++  const internals = worker as any;
++  const calls: any[] = [], events: any[] = [];
++  internals.sendRequest = async (method:string, params:any) => {
++    calls.push({method,params});
++    if (method === 'thread/start') return {thread:{id:'thread-test'},model:'server-configured-model'};
++    if (method === 'turn/start') {
++      queueMicrotask(() => {
++        for (const handler of [...internals.notificationHandlers]) {
++          handler('model/rerouted',{threadId:'thread-other',toModel:'unrelated'});
++          handler('model/rerouted',{threadId:'thread-test',fromModel:'server-configured-model',toModel:'routed-model',reason:'test'});
++          handler('turn/completed',{threadId:'thread-test',turn:{id:'turn-test',status:'completed',items:[],durationMs:1}});
++        }
++      });
++      return {turn:{id:'turn-test'}};
++    }
++  };
++  await worker.submitTurn('test', options, undefined, (method,params) => events.push({method,params}));
++  assert.equal(calls.find(c=>c.method==='turn/start').params.effort,'high');
++  assert.equal(calls.find(c=>c.method==='turn/start').params.model,'gpt-5.6-sol');
++  assert.equal(events[0].params.threadModel,'server-configured-model');
++  assert.equal(events[0].params.requestedModel,'gpt-5.6-sol');
++  assert.equal(events.filter(e=>e.method==='model/rerouted').length,1);
++  assert.equal(events.find(e=>e.method==='model/rerouted').params.toModel,'routed-model');
++});
++
++test('missing thread model stays unconfirmed and default effort is not fabricated', async () => {
++  const worker = new CodexSubprocess(), internals=worker as any;
++  const events:any[]=[], calls:any[]=[];
++  internals.sendRequest=async(method:string,params:any)=>{
++    calls.push({method,params});
++    if(method==='thread/start') return {thread:{id:'t'}};
++    queueMicrotask(()=>internals.notificationHandlers.slice().forEach((h:any)=>h('turn/completed',{threadId:'t',turn:{id:'v',status:'completed',items:[]}})));
++    return {turn:{id:'v'}};
++  };
++  await worker.submitTurn('test',{model:'gpt-5.6-sol'},undefined,(method,params)=>events.push({method,params}));
++  assert.equal(events[0].params.threadModel,null);
++  assert.equal(Object.hasOwn(calls[1].params,'effort'),false);
++});
++
++test('HTTP SSE delivers server evidence independently of the compatibility model label', async () => {
++  const {default:express}=await import('express');
++  const {CONFIG}=await import('../server/config.js');
++  const {createRouter}=await import('../server/routes.js');
++  const previousRuntime=CONFIG.runtime,previousStart=CodexSubprocess.prototype.start,previousSubmit=CodexSubprocess.prototype.submitTurnStreaming;
++  CONFIG.runtime='oneshot';
++  CodexSubprocess.prototype.start=async()=>({} as any);
++  CodexSubprocess.prototype.submitTurnStreaming=async(_prompt,options,delta,notify)=>{
++    assert.equal(options.effort,'high');
++    notify?.('ours/model',{threadModel:'server-model',requestedEffort:options.effort});
++    notify?.('model/rerouted',{fromModel:'server-model',toModel:'routed-model',reason:'test',privateField:'must-not-leak'});
++    delta('ok');
++    return {text:'ok',threadId:'t',turnId:'v',usage:null,durationMs:1,finishReason:'stop'};
++  };
++  const app=express();app.use(express.json());app.use(createRouter());
++  const server=app.listen(0,'127.0.0.1');
++  await new Promise<void>(resolve=>server.once('listening',resolve));
++  try{
++    const addr=server.address() as {port:number};
++    const res=await fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'gpt-5.6-sol',reasoning_effort:'high',messages:[{role:'user',content:'test'}],stream:true})});
++    const raw=await res.text();
++    const events=raw.split('\n').filter(l=>l.startsWith('data: {')).map(l=>JSON.parse(l.slice(6)));
++    const evidence=events.filter(e=>e.type==='ours.model');
++    assert.equal(evidence[0].threadModel,'server-model');
++    assert.equal(evidence[1].routedModel,'routed-model');
++    assert.equal(evidence[1].requestId,evidence[0].requestId);
++    assert.equal(raw.includes('must-not-leak'),false);
++    assert.equal(events.find(e=>e.choices?.[0]?.delta?.content==='ok').model,'gpt-5.6-sol');
++  }finally{
++    CONFIG.runtime=previousRuntime;CodexSubprocess.prototype.start=previousStart;CodexSubprocess.prototype.submitTurnStreaming=previousSubmit;
++    await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
++  }
++});
+diff --git a/src/adapter/openai-to-codex.ts b/src/adapter/openai-to-codex.ts
+index a4fe2f9..e529229 100644
+--- a/src/adapter/openai-to-codex.ts
++++ b/src/adapter/openai-to-codex.ts
+@@ -109,6 +109,7 @@ export function chatRequestToOptions(
+     options: {
+       model,
+       instructions: systemInstruction || defaults?.instructions,
++      effort: req.reasoning_effort ?? defaults?.effort,
+       timeoutMs: defaults?.timeoutMs,
+       initTimeoutMs: defaults?.initTimeoutMs,
+       turnStartTimeoutMs: defaults?.turnStartTimeoutMs,
+diff --git a/src/server/routes.ts b/src/server/routes.ts
+index 9cf892f..3463b77 100644
+--- a/src/server/routes.ts
++++ b/src/server/routes.ts
+@@ -211,7 +211,19 @@ export function createRouter(): Router {
+         });
+ 
+         const emulateTools = shouldEmulateOperationalTools(body);
+-        const observeNotification: NotificationCallback = (method, params) => phaseTracker.observe(method, params);
++        const observeNotification: NotificationCallback = (method, params) => {
++          phaseTracker.observe(method, params);
++          if (method !== "ours/model" && method !== "model/rerouted") return;
++          const p = params as Record<string, unknown>;
++          // Independent App Server evidence only. Never treat the request echo as confirmation.
++          const str = (value: unknown) => typeof value === "string" ? value.slice(0, 200) : null;
++          const evidence = method === "ours/model"
++            ? { source: "thread/start", requestedModel: model, threadModel: str(p.threadModel), requestedEffort: str(p.requestedEffort) }
++            : { source: "model/rerouted", requestedModel: model, fromModel: str(p.fromModel), routedModel: str(p.toModel), reason: str(p.reason) };
++          safeWrite(`data: ${JSON.stringify({ type: "ours.model", requestId, ...evidence })}\n\n`);
++          console.info("[ours:model]", JSON.stringify({ requestId, ...evidence }));
++          lastStreamWrite = Date.now();
++        };
+         let result: TurnResult;
+         try {
+           result = await runTurn(prompt, options, runtime, "chat_completions", emulateTools ? undefined : (delta) => {
+diff --git a/src/subprocess/manager.ts b/src/subprocess/manager.ts
+index 1770e92..c18c088 100644
+--- a/src/subprocess/manager.ts
++++ b/src/subprocess/manager.ts
+@@ -45,6 +45,7 @@ import type {
+ export interface CodexSubprocessOptions {
+   /** Codex model id, e.g. "gpt-5.5" */
+   model: string;
++  effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+   /** Working directory for the Codex agent */
+   cwd?: string;
+   /** Timeout in ms for the entire turn (default 120_000) */
+@@ -90,6 +91,7 @@ export class CodexSubprocess {
+   private killTimer: NodeJS.Timeout | null = null;
+   private exitReason: "clean" | "signal" | "error" | "timeout" | "killed" | "unknown" = "unknown";
+   private readonly instanceId = uuid();
++  private threadModels = new Map<string, string>();
+ 
+   /**
+    * Spawn `codex app-server`, complete the initialize handshake,
+@@ -196,6 +198,7 @@ export class CodexSubprocess {
+     }, options.initTimeoutMs || CONFIG.initTimeoutMs);
+ 
+     trace("subprocess.start_thread.result", { instanceId: this.instanceId, threadResp });
++    if (typeof threadResp.model === "string") this.threadModels.set(threadResp.thread.id, threadResp.model);
+     return threadResp.thread.id;
+   }
+ 
+@@ -215,6 +218,12 @@ export class CodexSubprocess {
+     trace("subprocess.submit_turn_on_thread.enter", { instanceId: this.instanceId, threadId, userText, options, streaming: Boolean(deltaCallback), imageUrls, dead: this.dead });
+     if (this.dead) throw new CodexProxyError("codex", "app-server process is dead", { detail: this.stderr });
+ 
++    notificationCallback?.("ours/model", {
++      threadId,
++      requestedModel: options.model,
++      threadModel: this.threadModels.get(threadId) || null,
++      requestedEffort: options.effort || null,
++    });
+     let tokenUsage: TokenUsageBreakdown | null = null;
+ 
+     // Collect assistant text from streamed deltas
+@@ -341,6 +350,7 @@ export class CodexSubprocess {
+         threadId,
+         input,
+         model: options.model,
++        ...(options.effort ? { effort: options.effort } : {}),
+       }, options.turnStartTimeoutMs || CONFIG.turnStartTimeoutMs);
+       trace("subprocess.turn_start.result", { instanceId: this.instanceId, threadId, turnStartResult });
+     } catch (err) {
+diff --git a/src/types/openai.ts b/src/types/openai.ts
+index b05775d..a27fe62 100644
+--- a/src/types/openai.ts
++++ b/src/types/openai.ts
+@@ -27,6 +27,7 @@ export interface CodexProxyRequestExtension {
+ 
+ export interface ChatCompletionRequest {
+   model?: string;
++  reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+   messages: ChatMessage[];
+   stream?: boolean;
+   temperature?: number;
