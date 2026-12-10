@@ -35,6 +35,9 @@ const loginState = {
 };
 
 let loginSession = null;
+let rateLimitsCache = null;
+let rateLimitsCacheAt = 0;
+let rateLimitsPromise = null;
 
 function setLoginState(update) {
   Object.assign(loginState, update, { updatedAt: new Date().toISOString() });
@@ -260,6 +263,110 @@ class LoginSession {
   }
 }
 
+class AppServerSession {
+  constructor(label = "codex-rpc") {
+    this.label = label;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.closed = false;
+    this.proc = spawn("codex", ["app-server", "--listen", "stdio://"], {
+      env: { ...process.env, CODEX_HOME: codexHome },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.proc.stderr.on("data", (chunk) => {
+      const text = String(chunk).trim();
+      if (text) console.error(`[${this.label}] ${text}`);
+    });
+    this.proc.on("exit", (code, signal) => {
+      this.closed = true;
+      for (const { reject } of this.pending.values()) {
+        reject(new Error(`app_server_exited_${code ?? signal ?? "unknown"}`));
+      }
+      this.pending.clear();
+    });
+
+    const lines = readline.createInterface({ input: this.proc.stdout });
+    lines.on("line", (line) => this.onMessage(line));
+  }
+
+  onMessage(line) {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (message.id == null || !this.pending.has(message.id)) return;
+    const pending = this.pending.get(message.id);
+    this.pending.delete(message.id);
+    if (message.error) pending.reject(new Error(message.error.message || "app_server_error"));
+    else pending.resolve(message.result);
+  }
+
+  send(method, params = {}) {
+    if (this.closed) return Promise.reject(new Error("app_server_closed"));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.proc.stdin.write(`${JSON.stringify({ method, id, params })}\n`);
+    });
+  }
+
+  notify(method, params = {}) {
+    if (!this.closed) this.proc.stdin.write(`${JSON.stringify({ method, params })}\n`);
+  }
+
+  async initialize() {
+    await this.send("initialize", {
+      clientInfo: {
+        name: "ours_codex_bridge",
+        title: "OURS Codex Bridge",
+        version: "1.1.0",
+      },
+    });
+    this.notify("initialized", {});
+  }
+
+  close() {
+    this.closed = true;
+    if (!this.proc.killed) this.proc.kill("SIGTERM");
+  }
+}
+
+async function readRateLimits({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && rateLimitsCache && now - rateLimitsCacheAt < 45_000) return rateLimitsCache;
+  if (rateLimitsPromise) return rateLimitsPromise;
+
+  rateLimitsPromise = (async () => {
+    const session = new AppServerSession("codex-usage");
+    const timeout = new Promise((_, reject) => {
+      setTimeout(() => reject(new Error("rate_limits_timeout")), 15_000).unref();
+    });
+    try {
+      const payload = await Promise.race([
+        (async () => {
+          await session.initialize();
+          return session.send("account/rateLimits/read", {});
+        })(),
+        timeout,
+      ]);
+      rateLimitsCache = payload || {};
+      rateLimitsCacheAt = Date.now();
+      return rateLimitsCache;
+    } finally {
+      session.close();
+    }
+  })();
+
+  try {
+    return await rateLimitsPromise;
+  } finally {
+    rateLimitsPromise = null;
+  }
+}
+
 async function startLogin() {
   const current = await checkLoginStatus();
   if (current.authenticated) {
@@ -377,6 +484,21 @@ const server = http.createServer(async (req, res) => {
       setLoginState({ status: "authenticated", error: null });
     }
     return json(res, 200, loginState);
+  }
+
+  if (req.url === "/v1/usage" && req.method === "GET") {
+    try {
+      const current = await checkLoginStatus();
+      if (!current.authenticated) return json(res, 401, { error: "codex_not_authenticated" });
+      const result = await readRateLimits();
+      return json(res, 200, {
+        ok: true,
+        fetchedAt: new Date().toISOString(),
+        ...result,
+      });
+    } catch (error) {
+      return json(res, 502, { error: error.message || "rate_limits_unavailable" });
+    }
   }
 
   if (req.url?.startsWith("/v1/") || req.url === "/v1") return proxyRequest(req, res);
