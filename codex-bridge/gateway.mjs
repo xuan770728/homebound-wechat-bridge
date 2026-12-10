@@ -3,6 +3,7 @@ import { spawn, execFile } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import readline from "node:readline";
+import { createAuthStore } from './auth-store.mjs';
 
 const port = Number(process.env.PORT || 10000);
 const bridgeKey = process.env.BRIDGE_KEY || "";
@@ -19,6 +20,10 @@ if (bridgeKey.length < 24) {
 }
 
 await mkdir(codexHome, { recursive: true });
+const authStore = createAuthStore({home:codexHome,key:bridgeKey,url:'https://sanctuary-pwa.xuan770728.workers.dev/api/codex/auth-state'});
+await authStore.restore();
+authStore.start();
+void authStore.backup();
 
 let proxyProcess = null;
 let shuttingDown = false;
@@ -178,7 +183,8 @@ class LoginSession {
     });
 
     this.proc.on("exit", (code, signal) => {
-      for (const { reject } of this.pending.values()) {
+      for (const { reject, timer } of this.pending.values()) {
+        clearTimeout(timer);
         reject(new Error(`app_server_exited_${code ?? signal ?? "unknown"}`));
       }
       this.pending.clear();
@@ -196,7 +202,8 @@ class LoginSession {
     const id = this.nextId++;
     const payload = { method, id, params };
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('login_request_timeout'));},20000);
+      this.pending.set(id, { resolve, reject, timer });
       this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
     });
   }
@@ -216,6 +223,7 @@ class LoginSession {
     if (message.id != null && this.pending.has(message.id)) {
       const pending = this.pending.get(message.id);
       this.pending.delete(message.id);
+      clearTimeout(pending.timer);
       if (message.error) pending.reject(new Error(message.error.message || "app_server_error"));
       else pending.resolve(message.result);
       return;
@@ -225,6 +233,7 @@ class LoginSession {
       const params = message.params || {};
       if (params.success) {
         setLoginState({ status: "authenticated", error: null });
+        void authStore.backup();
       } else {
         setLoginState({ status: "failed", error: params.error || "登录未完成" });
       }
@@ -373,7 +382,7 @@ async function startLogin() {
     setLoginState({ status: "authenticated", error: null });
     return loginState;
   }
-  if (loginSession && ["starting", "pending"].includes(loginState.status)) return loginState;
+  if (loginSession && ["starting", "pending"].includes(loginState.status) && Date.now()-Date.parse(loginState.updatedAt)<8*60000) return loginState;
 
   if (loginSession) loginSession.close();
   setLoginState({
@@ -421,6 +430,8 @@ function proxyRequest(req, res) {
     if (!res.headersSent) json(res, 502, { error: { message: "Codex bridge is starting", detail: error.code } });
     else res.destroy(error);
   });
+  upstream.setTimeout(180000, () => upstream.destroy(new Error('upstream_timeout')));
+  res.once('close', () => { if (!res.writableEnded) upstream.destroy(); });
   req.pipe(upstream);
 }
 
@@ -483,6 +494,9 @@ const server = http.createServer(async (req, res) => {
     if (current.authenticated && loginState.status !== "authenticated") {
       setLoginState({ status: "authenticated", error: null });
     }
+    if (!current.authenticated && loginState.status === 'authenticated') {
+      setLoginState({status:'idle',error:null});
+    }
     return json(res, 200, loginState);
   }
 
@@ -513,6 +527,7 @@ server.listen(port, "0.0.0.0", () => {
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  authStore.stop();
   if (restartTimer) clearTimeout(restartTimer);
   if (loginSession) loginSession.close();
   if (proxyProcess && !proxyProcess.killed) proxyProcess.kill("SIGTERM");

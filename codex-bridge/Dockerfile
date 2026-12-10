@@ -19,6 +19,7 @@ RUN git clone https://github.com/mehdic/codex-proxy.git /opt/codex-proxy \
 
 WORKDIR /app
 COPY gateway.mjs /app/gateway.mjs
+COPY auth-store.mjs /app/auth-store.mjs
 
 ENV NODE_ENV=production \
     CODEX_HOME=/data/codex \
